@@ -1,0 +1,54 @@
+services:
+  cert-provider:
+    image: ghcr.io/close2/cert-provider-for-toit:latest
+    build: .
+    container_name: cert-provider
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    environment:
+      LISTEN_ADDR: 0.0.0.0:8080
+      DATA_DIR: /data
+      BASE_DOMAIN: ${BASE_DOMAIN}
+      CF_API_TOKEN: ${CF_API_TOKEN}
+      CF_ZONE_ID: ${CF_ZONE_ID}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      DEFAULT_WILDCARD: ${DEFAULT_WILDCARD:-false}
+      ACME_DIRECTORY_URL: ${ACME_DIRECTORY_URL:-https://acme-v02.api.letsencrypt.org/directory}
+      ACME_CONTACT_EMAIL: ${ACME_CONTACT_EMAIL:-}
+      ACCOUNT_TTL_DAYS: ${ACCOUNT_TTL_DAYS:-730}
+      RENEW_BEFORE_DAYS: ${RENEW_BEFORE_DAYS:-30}
+      MAX_ACCOUNTS: ${MAX_ACCOUNTS:-500}
+      RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-60}
+      RUST_LOG: cert_provider=info
+    volumes:
+      - cert_data:/data
+    networks:
+      - cert_net
+    healthcheck:
+      disable: true # FROM scratch has no shell/curl; use cloudflared or external HTTP check on /healthz
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: cert-provider-tunnel
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      - cert-provider
+    networks:
+      - cert_net
+
+volumes:
+  cert_data:
+
+networks:
+  cert_net:
+    driver: bridge
