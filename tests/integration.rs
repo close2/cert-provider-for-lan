@@ -362,3 +362,79 @@ async fn mode_b_acme_dns_rolling_txt_and_reaper() {
     assert!(dns.get_txt_values(chal1).await.is_empty());
     assert!(dns.get_address(reg2["hostname"].as_str().unwrap()).await.is_some());
 }
+
+#[tokio::test]
+async fn delete_own_and_admin_accounts() {
+    let (base, _dir, store, dns, _issuer) =
+        spawn_test_server(Some("adm"), Duration::from_secs(5), Duration::ZERO).await;
+    let client = Client::new();
+
+    let reg1: Value = client
+        .post(format!("{base}/register/192.168.100.10"))
+        .bearer_auth("adm")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reg2: Value = client
+        .post(format!("{base}/register/192.168.100.11"))
+        .bearer_auth("adm")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let h1 = reg1["hostname"].as_str().unwrap();
+    let tok1 = reg1["password"].as_str().unwrap();
+    let h2 = reg2["hostname"].as_str().unwrap();
+    let tok2 = reg2["password"].as_str().unwrap();
+
+    // Device deletes its own account via DELETE /v1/account
+    let del1 = client
+        .delete(format!("{base}/v1/account"))
+        .bearer_auth(tok1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del1.status(), StatusCode::OK);
+    assert!(dns.get_address(h1).await.is_none());
+    assert!(store.get_by_username(reg1["username"].as_str().unwrap()).unwrap().is_none());
+
+    // Subsequent GET /v1/cert with deleted token returns 401
+    let cert_after = client
+        .get(format!("{base}/v1/cert"))
+        .bearer_auth(tok1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cert_after.status(), StatusCode::UNAUTHORIZED);
+
+    // Admin deletes second account by hostname via DELETE /v1/account/{id}
+    let unauth = client
+        .delete(format!("{base}/v1/account/{h2}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let del2 = client
+        .delete(format!("{base}/v1/account/{h2}"))
+        .bearer_auth("adm")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del2.status(), StatusCode::OK);
+    assert!(dns.get_address(h2).await.is_none());
+
+    let cert_after2 = client
+        .get(format!("{base}/v1/cert"))
+        .bearer_auth(tok2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cert_after2.status(), StatusCode::UNAUTHORIZED);
+}

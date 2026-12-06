@@ -26,4 +26,6 @@ docker compose up -d --build
 - `POST /register/<ip>?wildcard=false` or `POST /register` (`{"ip": "192.168.1.50", "wildcard": false}`) — requires `Authorization: Bearer <ADMIN_TOKEN>` when `ADMIN_TOKEN` is set.
 - `GET /v1/cert?ip=<optional>&wildcard=<optional>&force_renew=<optional>` — `Authorization: Bearer <token>`. Returns `200 OK` JSON (`hostname`, `cert_pem`, `key_pem`, `expires_at`, `wildcard`, `ip`) or `202 Accepted` (`Retry-After: 10`) while ACME validation finishes.
 - `PUT /v1/ip` — `{"ip": "192.168.1.99", "wildcard": false}` (`Bearer <token>` or `X-Api-User` + `X-Api-Key`).
+- `DELETE /v1/account` — `Bearer <token>` or `X-Api-User` + `X-Api-Key`. Deletes the device's Cloudflare DNS records and removes its account.
+- `DELETE /v1/account/<username|subdomain|hostname>` — `Authorization: Bearer <ADMIN_TOKEN>`. Admin cleanup endpoint removing an account and its Cloudflare DNS records.
 - `POST /update` — `X-Api-User` + `X-Api-Key`, `{"subdomain": "<slug>", "txt": "<43-char-base64url>"}`.

@@ -124,6 +124,19 @@ impl AccountStore {
         }
     }
 
+    pub fn get_by_subdomain(&self, subdomain: &str) -> Result<Option<AccountRecord>> {
+        let read_txn = self.db.begin_read()?;
+        let sub_idx = read_txn.open_table(SUBDOMAIN_INDEX)?;
+        let Some(username_val) = sub_idx.get(subdomain)? else {
+            return Ok(None);
+        };
+        let accounts = read_txn.open_table(ACCOUNTS)?;
+        match accounts.get(username_val.value())? {
+            Some(val) => Ok(Some(serde_json::from_slice(val.value())?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn authenticate_bearer(&self, token: &str) -> Result<Option<AccountRecord>> {
         let digest = hash_token(token);
         let read_txn = self.db.begin_read()?;

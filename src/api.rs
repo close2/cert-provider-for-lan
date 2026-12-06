@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -79,6 +79,8 @@ pub fn build_router(state: AppState, rate_limit_per_min: u32) -> Router {
         .route("/register/{ip}", post(register_path))
         .route("/v1/cert", get(get_cert))
         .route("/v1/ip", put(update_ip).post(update_ip))
+        .route("/v1/account", delete(delete_own_account))
+        .route("/v1/account/{id}", delete(delete_account_admin))
         .route("/update", post(acme_dns_update))
         .layer(middleware::from_fn_with_state(limiter, rate_limit_middleware))
         .layer(DefaultBodyLimit::max(4096))
@@ -665,4 +667,77 @@ async fn acme_dns_update(
     })?;
 
     Ok((StatusCode::OK, Json(json!({ "txt": body.txt }))))
+}
+
+async fn delete_own_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let (account, _) = authenticate_device(&state, &headers).await?;
+    delete_account_and_dns(&state, &account).await
+}
+
+async fn delete_account_admin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    if state.admin_token.is_none() {
+        return Err(ApiError::forbidden(
+            "admin account deletion requires ADMIN_TOKEN",
+        ));
+    }
+    check_admin_auth(&headers, state.admin_token.as_deref())?;
+
+    let trimmed = id.trim().trim_end_matches('.').to_ascii_lowercase();
+    let base_suffix = format!(".{}", state.dns.base_domain());
+    let slug = trimmed.strip_suffix(&base_suffix).unwrap_or(&trimmed);
+
+    let account = state
+        .store
+        .get_by_username(&id)?
+        .or(state.store.get_by_subdomain(slug)?)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "account not found"))?;
+
+    delete_account_and_dns(&state, &account).await
+}
+
+async fn delete_account_and_dns(
+    state: &AppState,
+    account: &AccountRecord,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    if let Err(err) = state
+        .dns
+        .delete_subdomain_records(
+            &account.subdomain,
+            account.host_record_id.as_deref(),
+            account.wildcard_record_id.as_deref(),
+            &account.txt_records,
+        )
+        .await
+    {
+        error!(
+            err = %format!("{err:#}"),
+            username = %account.username,
+            subdomain = %account.subdomain,
+            "DNS cleanup failed during account deletion"
+        );
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "failed deleting DNS records",
+        ));
+    }
+
+    state.store.delete_account(&account.username)?;
+    let hostname = state.dns.hostname_for(&account.subdomain);
+    info!(username = %account.username, %hostname, "deleted account and DNS records");
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "deleted": true,
+            "username": account.username,
+            "hostname": hostname
+        })),
+    ))
 }
