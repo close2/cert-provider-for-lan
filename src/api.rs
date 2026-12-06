@@ -129,7 +129,7 @@ impl From<anyhow::Error> for ApiError {
                 DbError::NotFound => Self::new(StatusCode::NOT_FOUND, db_err.to_string()),
             };
         }
-        error!(%err, "internal server error");
+        error!(err = %format!("{err:#}"), "internal server error");
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
     }
 }
@@ -278,7 +278,7 @@ async fn perform_register(
         .sync_ip(&subdomain, ip, wildcard, &mut host_record_id, &mut wildcard_record_id)
         .await
     {
-        error!(%err, %subdomain, "Cloudflare DNS sync failed during registration");
+        error!(err = %format!("{err:#}"), %subdomain, "Cloudflare DNS sync failed during registration");
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             "failed creating DNS records",
@@ -382,7 +382,7 @@ async fn get_cert(
             )
             .await
         {
-            error!(%err, username = %account.username, "failed syncing IP on /v1/cert");
+            error!(err = %format!("{err:#}"), username = %account.username, "failed syncing IP on /v1/cert");
             return Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "failed updating DNS IP record",
@@ -539,18 +539,25 @@ async fn ensure_issuance_task(
                             Ok(())
                         }) {
                             Ok(_) => Ok(()),
-                            Err(e) => Err(e.to_string()),
+                            Err(e) => Err(format!("{e:#}")),
                         }
                     }
-                    Err(e) => Err(e.to_string()),
+                    Err(e) => Err(format!("{e:#}")),
                 }
             }
             Err(e) => {
+                let err_chain = format!("{e:#}");
+                warn!(
+                    username = %username,
+                    subdomain = %subdomain,
+                    err = %err_chain,
+                    "background certificate issuance failed"
+                );
                 let _ = state_clone.store.update_account(&username, |rec| {
                     rec.txt_records = txt_ring;
                     Ok(())
                 });
-                Err(e.to_string())
+                Err(err_chain)
             }
         };
 
@@ -587,7 +594,7 @@ async fn update_ip(
         .sync_ip(&account.subdomain, body.ip, wildcard, &mut host_id, &mut wild_id)
         .await
     {
-        error!(%err, username = %account.username, "DNS IP update failed");
+        error!(err = %format!("{err:#}"), username = %account.username, "DNS IP update failed");
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             "failed updating DNS records",
@@ -644,7 +651,7 @@ async fn acme_dns_update(
         .push_acme_txt(&account.subdomain, &body.txt, &mut ring)
         .await
     {
-        error!(%err, username = %account.username, "failed pushing ACME TXT record");
+        error!(err = %format!("{err:#}"), username = %account.username, "failed pushing ACME TXT record");
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             "failed updating ACME TXT record",

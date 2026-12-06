@@ -7,9 +7,13 @@ use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
     NewOrder, OrderStatus, RetryPolicy,
 };
-use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
+use rcgen::{
+    CertificateParams, CertificateSigningRequest, DistinguishedName, DnType, KeyPair,
+    PKCS_ECDSA_P256_SHA256,
+};
 use reqwest::Client;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
@@ -57,9 +61,9 @@ impl LetsEncryptIssuer {
             .build()
             .context("failed to build DoH client")?;
         Ok(Self {
+            creds_path: acme_account_path(data_dir, &directory_url),
             directory_url,
             contact_email,
-            creds_path: data_dir.join("acme_account.json"),
             dns_propagation_wait: Duration::from_secs(dns_propagation_wait_secs),
             account_lock: Mutex::new(None),
             doh_client,
@@ -130,26 +134,46 @@ impl LetsEncryptIssuer {
         tokio::time::sleep(self.dns_propagation_wait).await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut last_found: Option<Vec<String>> = None;
+        let mut last_err: Option<String> = None;
+
         while tokio::time::Instant::now() < deadline {
-            if let Ok(found) = self.query_cloudflare_doh_txt(fqdn).await
-                && expected_values.iter().all(|exp| found.iter().any(|f| f == exp))
-            {
-                debug!(%fqdn, "Cloudflare DoH confirmed ACME TXT propagation");
-                return;
+            match self.query_cloudflare_doh_txt(fqdn).await {
+                Ok(found) => {
+                    if expected_values.iter().all(|exp| found.iter().any(|f| f == exp)) {
+                        debug!(%fqdn, "Cloudflare DoH confirmed ACME TXT propagation");
+                        return;
+                    }
+                    debug!(%fqdn, ?found, ?expected_values, "Cloudflare DoH TXT not yet matching");
+                    last_found = Some(found);
+                    last_err = None;
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    debug!(%fqdn, err = %msg, "Cloudflare DoH TXT query failed");
+                    last_err = Some(msg);
+                }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        warn!(%fqdn, "DoH check did not confirm TXT before timeout; proceeding with ACME challenge");
+        warn!(
+            %fqdn,
+            ?last_found,
+            ?last_err,
+            "DoH check did not confirm TXT before timeout; proceeding with ACME challenge"
+        );
     }
 
     async fn query_cloudflare_doh_txt(&self, fqdn: &str) -> Result<Vec<String>> {
         #[derive(Deserialize)]
         struct DohResp {
             #[serde(rename = "Answer", default)]
-            answer: Vec<DohAnswer>,
+            answer: Option<Vec<DohAnswer>>,
         }
         #[derive(Deserialize)]
         struct DohAnswer {
+            #[serde(rename = "type", default)]
+            record_type: u16,
             data: String,
         }
 
@@ -166,8 +190,10 @@ impl LetsEncryptIssuer {
 
         Ok(resp
             .answer
+            .unwrap_or_default()
             .into_iter()
-            .map(|a| a.data.trim().trim_matches('"').to_string())
+            .filter(|a| a.record_type == 0 || a.record_type == 16)
+            .map(|a| parse_doh_txt_data(&a.data))
             .collect())
     }
 }
@@ -244,10 +270,7 @@ impl CertIssuer for LetsEncryptIssuer {
             bail!("ACME order failed to become ready (status: {status:?})");
         }
 
-        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
-            .context("failed generating ECDSA P-256 keypair")?;
-        let params = CertificateParams::new(domains)?;
-        let csr = params.serialize_request(&key_pair)?;
+        let (key_pair, csr) = build_p256_csr(domains)?;
 
         order
             .finalize_csr(csr.der())
@@ -277,6 +300,50 @@ impl CertIssuer for LetsEncryptIssuer {
             wildcard,
         })
     }
+}
+
+pub fn acme_account_path(data_dir: &Path, directory_url: &str) -> PathBuf {
+    let digest = Sha256::digest(directory_url.trim().as_bytes());
+    let mut prefix = String::with_capacity(16);
+    for b in &digest[..8] {
+        prefix.push_str(&format!("{b:02x}"));
+    }
+    data_dir.join(format!("acme_account_{prefix}.json"))
+}
+
+pub fn build_p256_csr(domains: Vec<String>) -> Result<(KeyPair, CertificateSigningRequest)> {
+    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+        .context("failed generating ECDSA P-256 keypair")?;
+    let mut params = CertificateParams::new(domains)?;
+    // Clear rcgen's default CN ("rcgen self signed cert"), which Let's Encrypt rejects as badCSR.
+    params.distinguished_name = DistinguishedName::new();
+    let csr = params.serialize_request(&key_pair)?;
+    Ok((key_pair, csr))
+}
+
+/// Parses RFC 1035 character-string TXT RDATA returned by Cloudflare DoH JSON API,
+/// concatenating quoted segments (e.g. `"part1" "part2"` -> `part1part2`) and unescaping `\"`/`\\`.
+pub fn parse_doh_txt_data(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.contains('"') {
+        return trimmed.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars();
+    let mut in_quotes = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            '\\' if in_quotes => {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            }
+            c if in_quotes => out.push(c),
+            _ => {}
+        }
+    }
+    out
 }
 
 pub fn extract_leaf_not_after(cert_pem: &str) -> Option<u64> {
@@ -339,5 +406,68 @@ impl CertIssuer for MockCertIssuer {
             expires_at,
             wildcard,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use x509_parser::extensions::GeneralName;
+    use x509_parser::prelude::{FromDer, ParsedExtension, X509CertificationRequest};
+
+    #[test]
+    fn csr_has_empty_subject_and_valid_sans() {
+        let domains = vec![
+            "quiet-otter.iot.hexe.monster".to_string(),
+            "*.quiet-otter.iot.hexe.monster".to_string(),
+        ];
+        let (_kp, csr) = build_p256_csr(domains).unwrap();
+        let (_, parsed) = X509CertificationRequest::from_der(csr.der()).unwrap();
+        assert_eq!(parsed.certification_request_info.subject.iter_common_name().count(), 0);
+
+        let san_ext = parsed
+            .requested_extensions()
+            .expect("missing requestedExtensions")
+            .find_map(|ext| match ext {
+                ParsedExtension::SubjectAlternativeName(san) => Some(san),
+                _ => None,
+            })
+            .expect("missing SAN extension");
+
+        let dns_names: Vec<&str> = san_ext
+            .general_names
+            .iter()
+            .filter_map(|gn| match gn {
+                GeneralName::DNSName(name) => Some(*name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            dns_names,
+            vec![
+                "quiet-otter.iot.hexe.monster",
+                "*.quiet-otter.iot.hexe.monster"
+            ]
+        );
+    }
+
+    #[test]
+    fn account_path_separates_staging_and_production() {
+        let dir = Path::new("/data");
+        let staging = acme_account_path(
+            dir,
+            "https://acme-staging-v02.api.letsencrypt.org/directory",
+        );
+        let prod = acme_account_path(dir, "https://acme-v02.api.letsencrypt.org/directory");
+        assert_ne!(staging, prod);
+        assert!(staging.starts_with(dir));
+        assert!(prod.starts_with(dir));
+    }
+
+    #[test]
+    fn parses_doh_txt_formats() {
+        assert_eq!(parse_doh_txt_data("\"abc123_-xyz\""), "abc123_-xyz");
+        assert_eq!(parse_doh_txt_data("\"part1\" \"part2\""), "part1part2");
+        assert_eq!(parse_doh_txt_data("plain-value"), "plain-value");
     }
 }
