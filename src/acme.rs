@@ -9,7 +9,7 @@ use instant_acme::{
 };
 use rcgen::{
     CertificateParams, CertificateSigningRequest, DistinguishedName, DnType, KeyPair,
-    PKCS_ECDSA_P256_SHA256,
+    PKCS_ECDSA_P384_SHA384,
 };
 use reqwest::Client;
 use serde::Deserialize;
@@ -270,7 +270,7 @@ impl CertIssuer for LetsEncryptIssuer {
             bail!("ACME order failed to become ready (status: {status:?})");
         }
 
-        let (key_pair, csr) = build_p256_csr(domains)?;
+        let (key_pair, csr) = build_p384_csr(domains)?;
 
         order
             .finalize_csr(csr.der())
@@ -311,9 +311,9 @@ pub fn acme_account_path(data_dir: &Path, directory_url: &str) -> PathBuf {
     data_dir.join(format!("acme_account_{prefix}.json"))
 }
 
-pub fn build_p256_csr(domains: Vec<String>) -> Result<(KeyPair, CertificateSigningRequest)> {
-    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
-        .context("failed generating ECDSA P-256 keypair")?;
+pub fn build_p384_csr(domains: Vec<String>) -> Result<(KeyPair, CertificateSigningRequest)> {
+    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
+        .context("failed generating ECDSA P-384 keypair")?;
     let mut params = CertificateParams::new(domains)?;
     // Clear rcgen's default CN ("rcgen self signed cert"), which Let's Encrypt rejects as badCSR.
     params.distinguished_name = DistinguishedName::new();
@@ -353,7 +353,7 @@ pub fn extract_leaf_not_after(cert_pem: &str) -> Option<u64> {
     u64::try_from(ts).ok()
 }
 
-/// Self-signed ECDSA P-256 issuer for automated tests and offline development (`MOCK_ACME=true`).
+/// Self-signed ECDSA P-384 issuer for automated tests and offline development (`MOCK_ACME=true`).
 pub struct MockCertIssuer {
     pub delay: Duration,
 }
@@ -390,7 +390,7 @@ impl CertIssuer for MockCertIssuer {
         params
             .distinguished_name
             .push(DnType::CommonName, hostname);
-        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)?;
         let cert = params.self_signed(&key_pair)?;
         let cert_pem = cert.pem();
         let expires_at = extract_leaf_not_after(&cert_pem).unwrap_or_else(|| {
@@ -421,8 +421,13 @@ mod tests {
             "quiet-otter.iot.hexe.monster".to_string(),
             "*.quiet-otter.iot.hexe.monster".to_string(),
         ];
-        let (_kp, csr) = build_p256_csr(domains).unwrap();
+        let (kp, csr) = build_p384_csr(domains).unwrap();
+        assert_eq!(kp.algorithm(), &PKCS_ECDSA_P384_SHA384);
         let (_, parsed) = X509CertificationRequest::from_der(csr.der()).unwrap();
+        assert_eq!(
+            parsed.signature_algorithm.algorithm.to_id_string(),
+            "1.2.840.10045.4.3.3"
+        );
         assert_eq!(parsed.certification_request_info.subject.iter_common_name().count(), 0);
 
         let san_ext = parsed

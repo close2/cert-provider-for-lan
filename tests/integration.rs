@@ -177,6 +177,13 @@ async fn mode_a_cert_lifecycle_ip_change_and_wildcard_upgrade() {
     let cert1: Value = r.json().await.unwrap();
     assert_eq!(cert1["wildcard"], false);
     assert!(cert1["cert_pem"].as_str().unwrap().contains("BEGIN CERTIFICATE"));
+    let (_, pem) =
+        x509_parser::pem::parse_x509_pem(cert1["cert_pem"].as_str().unwrap().as_bytes()).unwrap();
+    let (_, parsed_cert) = x509_parser::parse_x509_certificate(&pem.contents).unwrap();
+    assert_eq!(
+        parsed_cert.signature_algorithm.algorithm.to_id_string(),
+        "1.2.840.10045.4.3.3"
+    );
     assert!(cert1["key_pem"].as_str().unwrap().contains("BEGIN PRIVATE KEY"));
     assert_eq!(issuer.count(), 1);
 
