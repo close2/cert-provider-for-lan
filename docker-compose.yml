@@ -1,6 +1,6 @@
 services:
   cert-provider:
-    image: ghcr.io/close2/cert-provider-for-toit:latest
+    image: ghcr.io/close2/cert-provider-for-lan:latest
     build: .
     container_name: cert-provider
     restart: unless-stopped

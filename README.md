@@ -1,6 +1,6 @@
-# cert-provider-for-toit
+# cert-provider-for-lan
 
-Minimal, security-hardened Rust service for issuing browser-trusted Let's Encrypt HTTPS certificates to LAN ESP32 / Toit devices behind a Cloudflare Tunnel.
+Minimal, security-hardened Rust service for issuing browser-trusted Let's Encrypt HTTPS certificates to LAN / IoT devices behind a Cloudflare Tunnel.
 
 Supports both:
 - **Managed Mode (ESP32 token client):** Server updates Cloudflare DNS, runs ACMEv2 `dns-01`, encrypts cached private keys at rest with `HKDF-SHA256(token)` + `ChaCha20-Poly1305`, and serves PEM bundles over `GET /v1/cert`.

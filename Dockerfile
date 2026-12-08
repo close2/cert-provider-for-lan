@@ -14,7 +14,7 @@ COPY src ./src
 RUN TARGET=$(rustc -vV | sed -n 's/host: //p') && \
     touch src/main.rs src/lib.rs && \
     cargo build --release --locked --target "$TARGET" && \
-    cp "target/$TARGET/release/cert-provider-for-toit" /cert-provider && \
+    cp "target/$TARGET/release/cert-provider-for-lan" /cert-provider && \
     mkdir -p /empty-data && \
     chown 65532:65532 /empty-data && \
     chmod 0700 /empty-data

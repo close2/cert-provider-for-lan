@@ -1,16 +1,16 @@
 [package]
 name = "cert-provider"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "LAN HTTPS certificate & ACME-DNS provider for ESP32 / Toit devices behind Cloudflare Tunnel."
+description = "LAN HTTPS certificate & ACME-DNS provider for IoT / LAN devices behind Cloudflare Tunnel."
 
 [lib]
 name = "cert_provider"
 path = "src/lib.rs"
 
 [[bin]]
-name = "cert-provider-for-toit"
+name = "cert-provider-for-lan"
 path = "src/main.rs"
 
 [dependencies]
