@@ -120,7 +120,8 @@ impl LetsEncryptIssuer {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.creds_path, std::fs::Permissions::from_mode(0o600));
+            let _ =
+                std::fs::set_permissions(&self.creds_path, std::fs::Permissions::from_mode(0o600));
         }
         info!(path = %self.creds_path.display(), directory = %self.directory_url, "created ACME account");
         *guard = Some(acc.clone());
@@ -140,7 +141,10 @@ impl LetsEncryptIssuer {
         while tokio::time::Instant::now() < deadline {
             match self.query_cloudflare_doh_txt(fqdn).await {
                 Ok(found) => {
-                    if expected_values.iter().all(|exp| found.iter().any(|f| f == exp)) {
+                    if expected_values
+                        .iter()
+                        .all(|exp| found.iter().any(|f| f == exp))
+                    {
                         debug!(%fqdn, "Cloudflare DoH confirmed ACME TXT propagation");
                         return;
                     }
@@ -387,9 +391,7 @@ impl CertIssuer for MockCertIssuer {
             domains.push(format!("*.{hostname}"));
         }
         let mut params = CertificateParams::new(domains)?;
-        params
-            .distinguished_name
-            .push(DnType::CommonName, hostname);
+        params.distinguished_name.push(DnType::CommonName, hostname);
         let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)?;
         let cert = params.self_signed(&key_pair)?;
         let cert_pem = cert.pem();
@@ -428,7 +430,14 @@ mod tests {
             parsed.signature_algorithm.algorithm.to_id_string(),
             "1.2.840.10045.4.3.3"
         );
-        assert_eq!(parsed.certification_request_info.subject.iter_common_name().count(), 0);
+        assert_eq!(
+            parsed
+                .certification_request_info
+                .subject
+                .iter_common_name()
+                .count(),
+            0
+        );
 
         let san_ext = parsed
             .requested_extensions()

@@ -6,11 +6,7 @@ use tracing::{error, info, warn};
 use crate::db::{AccountStore, now_unix};
 use crate::dns::DnsProvider;
 
-pub async fn run_reaper_once(
-    store: &AccountStore,
-    dns: &dyn DnsProvider,
-    ttl_days: u64,
-) -> usize {
+pub async fn run_reaper_once(store: &AccountStore, dns: &dyn DnsProvider, ttl_days: u64) -> usize {
     let ttl_secs = ttl_days.saturating_mul(86_400);
     let now = now_unix();
     let expired = match store.list_expired(now, ttl_secs) {
@@ -59,11 +55,7 @@ pub async fn run_reaper_once(
     deleted
 }
 
-pub fn spawn_reaper_task(
-    store: Arc<AccountStore>,
-    dns: Arc<dyn DnsProvider>,
-    ttl_days: u64,
-) {
+pub fn spawn_reaper_task(store: Arc<AccountStore>, dns: Arc<dyn DnsProvider>, ttl_days: u64) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(24 * 3600));
         loop {

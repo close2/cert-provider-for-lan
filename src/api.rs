@@ -82,7 +82,10 @@ pub fn build_router(state: AppState, rate_limit_per_min: u32) -> Router {
         .route("/v1/account", delete(delete_own_account))
         .route("/v1/account/{id}", delete(delete_account_admin))
         .route("/update", post(acme_dns_update))
-        .layer(middleware::from_fn_with_state(limiter, rate_limit_middleware))
+        .layer(middleware::from_fn_with_state(
+            limiter,
+            rate_limit_middleware,
+        ))
         .layer(DefaultBodyLimit::max(4096))
         .with_state(state)
 }
@@ -177,7 +180,9 @@ fn check_admin_auth(headers: &HeaderMap, configured: Option<&str>) -> Result<(),
 
 fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let rest = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))?;
+    let rest = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))?;
     let trimmed = rest.trim();
     if trimmed.is_empty() {
         None
@@ -252,8 +257,7 @@ async fn perform_register(
     ip: IpAddr,
     wildcard: bool,
 ) -> Result<(StatusCode, Json<RegisterResponse>), ApiError> {
-    validate_lan_ip(ip, state.allow_cgnat)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    validate_lan_ip(ip, state.allow_cgnat).map_err(|e| ApiError::bad_request(e.to_string()))?;
 
     if state.store.count_accounts()? >= state.max_accounts {
         return Err(ApiError::new(
@@ -270,14 +274,20 @@ async fn perform_register(
             break;
         }
     }
-    let subdomain =
-        subdomain.ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "failed allocating subdomain"))?;
+    let subdomain = subdomain
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "failed allocating subdomain"))?;
 
     let mut host_record_id = None;
     let mut wildcard_record_id = None;
     if let Err(err) = state
         .dns
-        .sync_ip(&subdomain, ip, wildcard, &mut host_record_id, &mut wildcard_record_id)
+        .sync_ip(
+            &subdomain,
+            ip,
+            wildcard,
+            &mut host_record_id,
+            &mut wildcard_record_id,
+        )
         .await
     {
         error!(err = %format!("{err:#}"), %subdomain, "Cloudflare DNS sync failed during registration");
@@ -412,7 +422,9 @@ async fn get_cert(
         && (!desired_wildcard || cached.cert_wildcard)
     {
         let key_pem = decrypt_private_key(&token, &account.subdomain, &cached.encrypted_key)
-            .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "failed decrypting key"))?;
+            .map_err(|_| {
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "failed decrypting key")
+            })?;
         let resp = CertResponse {
             hostname: state.dns.hostname_for(&account.subdomain),
             cert_pem: cached.cert_pem.clone(),
@@ -426,11 +438,7 @@ async fn get_cert(
 
     let mut rx = ensure_issuance_task(&state, &account, &token, desired_wildcard).await;
 
-    let wait_res = tokio::time::timeout(
-        state.sync_cert_wait,
-        rx.wait_for(|v| v.is_some()),
-    )
-    .await;
+    let wait_res = tokio::time::timeout(state.sync_cert_wait, rx.wait_for(|v| v.is_some())).await;
 
     match wait_res {
         Ok(Ok(guard)) => match guard.as_ref().expect("wait_for ensured Some") {
@@ -442,15 +450,13 @@ async fn get_cert(
                 let cached = fresh.cached_cert.ok_or_else(|| {
                     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "missing issued cert")
                 })?;
-                let key_pem =
-                    decrypt_private_key(&token, &fresh.subdomain, &cached.encrypted_key).map_err(
-                        |_| {
-                            ApiError::new(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "failed decrypting issued key",
-                            )
-                        },
-                    )?;
+                let key_pem = decrypt_private_key(&token, &fresh.subdomain, &cached.encrypted_key)
+                    .map_err(|_| {
+                        ApiError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "failed decrypting issued key",
+                        )
+                    })?;
                 let resp = CertResponse {
                     hostname: state.dns.hostname_for(&fresh.subdomain),
                     cert_pem: cached.cert_pem,
@@ -523,30 +529,28 @@ async fn ensure_issuance_task(
             )
             .await
         {
-            Ok(issued) => {
-                match encrypt_private_key(&token_owned, &subdomain, &issued.key_pem) {
-                    Ok(encrypted_key) => {
-                        let cached = CachedCert {
-                            cert_pem: issued.cert_pem,
-                            encrypted_key,
-                            expires_at: issued.expires_at,
-                            cert_wildcard: issued.wildcard,
-                        };
-                        let now = now_unix();
-                        match state_clone.store.update_account(&username, |rec| {
-                            rec.wildcard = desired_wildcard;
-                            rec.txt_records = txt_ring;
-                            rec.cached_cert = Some(cached);
-                            rec.last_used_at = now;
-                            Ok(())
-                        }) {
-                            Ok(_) => Ok(()),
-                            Err(e) => Err(format!("{e:#}")),
-                        }
+            Ok(issued) => match encrypt_private_key(&token_owned, &subdomain, &issued.key_pem) {
+                Ok(encrypted_key) => {
+                    let cached = CachedCert {
+                        cert_pem: issued.cert_pem,
+                        encrypted_key,
+                        expires_at: issued.expires_at,
+                        cert_wildcard: issued.wildcard,
+                    };
+                    let now = now_unix();
+                    match state_clone.store.update_account(&username, |rec| {
+                        rec.wildcard = desired_wildcard;
+                        rec.txt_records = txt_ring;
+                        rec.cached_cert = Some(cached);
+                        rec.last_used_at = now;
+                        Ok(())
+                    }) {
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(format!("{e:#}")),
                     }
-                    Err(e) => Err(format!("{e:#}")),
                 }
-            }
+                Err(e) => Err(format!("{e:#}")),
+            },
             Err(e) => {
                 let err_chain = format!("{e:#}");
                 warn!(
@@ -593,7 +597,13 @@ async fn update_ip(
 
     if let Err(err) = state
         .dns
-        .sync_ip(&account.subdomain, body.ip, wildcard, &mut host_id, &mut wild_id)
+        .sync_ip(
+            &account.subdomain,
+            body.ip,
+            wildcard,
+            &mut host_id,
+            &mut wild_id,
+        )
         .await
     {
         error!(err = %format!("{err:#}"), username = %account.username, "DNS IP update failed");

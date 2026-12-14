@@ -176,7 +176,12 @@ async fn mode_a_cert_lifecycle_ip_change_and_wildcard_upgrade() {
     assert_eq!(r.status(), StatusCode::OK);
     let cert1: Value = r.json().await.unwrap();
     assert_eq!(cert1["wildcard"], false);
-    assert!(cert1["cert_pem"].as_str().unwrap().contains("BEGIN CERTIFICATE"));
+    assert!(
+        cert1["cert_pem"]
+            .as_str()
+            .unwrap()
+            .contains("BEGIN CERTIFICATE")
+    );
     let (_, pem) =
         x509_parser::pem::parse_x509_pem(cert1["cert_pem"].as_str().unwrap().as_bytes()).unwrap();
     let (_, parsed_cert) = x509_parser::parse_x509_certificate(&pem.contents).unwrap();
@@ -184,7 +189,12 @@ async fn mode_a_cert_lifecycle_ip_change_and_wildcard_upgrade() {
         parsed_cert.signature_algorithm.algorithm.to_id_string(),
         "1.2.840.10045.4.3.3"
     );
-    assert!(cert1["key_pem"].as_str().unwrap().contains("BEGIN PRIVATE KEY"));
+    assert!(
+        cert1["key_pem"]
+            .as_str()
+            .unwrap()
+            .contains("BEGIN PRIVATE KEY")
+    );
     assert_eq!(issuer.count(), 1);
 
     // IP change should update DNS but reuse cached cert (NO new ACME issuance!)
@@ -227,12 +237,8 @@ async fn mode_a_cert_lifecycle_ip_change_and_wildcard_upgrade() {
 
 #[tokio::test]
 async fn async_202_coalesces_slow_issuance() {
-    let (base, _dir, _store, _dns, issuer) = spawn_test_server(
-        None,
-        Duration::from_millis(80),
-        Duration::from_millis(300),
-    )
-    .await;
+    let (base, _dir, _store, _dns, issuer) =
+        spawn_test_server(None, Duration::from_millis(80), Duration::from_millis(300)).await;
     let client = Client::new();
 
     let reg: Value = client
@@ -364,10 +370,23 @@ async fn mode_b_acme_dns_rolling_txt_and_reaper() {
     let deleted = run_reaper_once(&store, dns.as_ref(), 730).await;
     assert_eq!(deleted, 1);
     assert!(store.get_by_username(u1).unwrap().is_none());
-    assert!(store.get_by_username(reg2["username"].as_str().unwrap()).unwrap().is_some());
-    assert!(dns.get_address(reg1["hostname"].as_str().unwrap()).await.is_none());
+    assert!(
+        store
+            .get_by_username(reg2["username"].as_str().unwrap())
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        dns.get_address(reg1["hostname"].as_str().unwrap())
+            .await
+            .is_none()
+    );
     assert!(dns.get_txt_values(chal1).await.is_empty());
-    assert!(dns.get_address(reg2["hostname"].as_str().unwrap()).await.is_some());
+    assert!(
+        dns.get_address(reg2["hostname"].as_str().unwrap())
+            .await
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -409,7 +428,12 @@ async fn delete_own_and_admin_accounts() {
         .unwrap();
     assert_eq!(del1.status(), StatusCode::OK);
     assert!(dns.get_address(h1).await.is_none());
-    assert!(store.get_by_username(reg1["username"].as_str().unwrap()).unwrap().is_none());
+    assert!(
+        store
+            .get_by_username(reg1["username"].as_str().unwrap())
+            .unwrap()
+            .is_none()
+    );
 
     // Subsequent GET /v1/cert with deleted token returns 401
     let cert_after = client

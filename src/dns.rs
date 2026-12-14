@@ -49,11 +49,7 @@ pub trait DnsProvider: Send + Sync {
         ring: &mut Vec<TxtRecordEntry>,
     ) -> Result<()>;
 
-    async fn clear_acme_txt(
-        &self,
-        subdomain: &str,
-        ring: &mut Vec<TxtRecordEntry>,
-    ) -> Result<()>;
+    async fn clear_acme_txt(&self, subdomain: &str, ring: &mut Vec<TxtRecordEntry>) -> Result<()>;
 
     async fn delete_subdomain_records(
         &self,
@@ -249,7 +245,10 @@ impl CloudflareDns {
         if let Some(rt) = record_type {
             req = req.query(&[("type", rt)]);
         }
-        let resp = req.send().await.context("Cloudflare GET dns_records failed")?;
+        let resp = req
+            .send()
+            .await
+            .context("Cloudflare GET dns_records failed")?;
         parse_cf_response(resp).await
     }
 
@@ -275,7 +274,10 @@ impl CloudflareDns {
 
 async fn parse_cf_response<T: for<'de> Deserialize<'de>>(resp: reqwest::Response) -> Result<T> {
     let status = resp.status();
-    let text = resp.text().await.context("failed reading Cloudflare body")?;
+    let text = resp
+        .text()
+        .await
+        .context("failed reading Cloudflare body")?;
     let parsed: CfResponse<T> = serde_json::from_str(&text)
         .with_context(|| format!("invalid Cloudflare JSON (status {status}): {text}"))?;
     if !status.is_success() || !parsed.success {
@@ -360,11 +362,7 @@ impl DnsProvider for CloudflareDns {
         Ok(())
     }
 
-    async fn clear_acme_txt(
-        &self,
-        subdomain: &str,
-        ring: &mut Vec<TxtRecordEntry>,
-    ) -> Result<()> {
+    async fn clear_acme_txt(&self, subdomain: &str, ring: &mut Vec<TxtRecordEntry>) -> Result<()> {
         let fqdn = self.challenge_fqdn_for(subdomain);
         ensure_within_base_domain(&fqdn, &self.base_domain)?;
         for entry in ring.drain(..) {
@@ -516,11 +514,7 @@ impl DnsProvider for InMemoryDns {
         Ok(())
     }
 
-    async fn clear_acme_txt(
-        &self,
-        subdomain: &str,
-        ring: &mut Vec<TxtRecordEntry>,
-    ) -> Result<()> {
+    async fn clear_acme_txt(&self, subdomain: &str, ring: &mut Vec<TxtRecordEntry>) -> Result<()> {
         let fqdn = self.challenge_fqdn_for(subdomain);
         ensure_within_base_domain(&fqdn, &self.base_domain)?;
         ring.clear();
@@ -556,9 +550,19 @@ mod tests {
 
     #[test]
     fn base_domain_suffix_guard() {
-        assert!(ensure_within_base_domain("quiet-otter.iot.hexe.monster", "iot.hexe.monster").is_ok());
-        assert!(ensure_within_base_domain("*.quiet-otter.iot.hexe.monster", "iot.hexe.monster").is_ok());
-        assert!(ensure_within_base_domain("_acme-challenge.quiet-otter.iot.hexe.monster", "iot.hexe.monster").is_ok());
+        assert!(
+            ensure_within_base_domain("quiet-otter.iot.hexe.monster", "iot.hexe.monster").is_ok()
+        );
+        assert!(
+            ensure_within_base_domain("*.quiet-otter.iot.hexe.monster", "iot.hexe.monster").is_ok()
+        );
+        assert!(
+            ensure_within_base_domain(
+                "_acme-challenge.quiet-otter.iot.hexe.monster",
+                "iot.hexe.monster"
+            )
+            .is_ok()
+        );
 
         // Must reject parent zone, sibling subdomains, and suffix trickery
         assert!(ensure_within_base_domain("iot.hexe.monster", "iot.hexe.monster").is_err());
@@ -574,6 +578,8 @@ mod tests {
         assert!(validate_acme_txt(valid));
         assert!(!validate_acme_txt("v=spf1 include:_spf.google.com ~all"));
         assert!(!validate_acme_txt("too-short"));
-        assert!(!validate_acme_txt("aB3_dE5-gH7_jK9-mN1_pQ3-rS5_tU7-vW9_xY1-zA="));
+        assert!(!validate_acme_txt(
+            "aB3_dE5-gH7_jK9-mN1_pQ3-rS5_tU7-vW9_xY1-zA="
+        ));
     }
 }

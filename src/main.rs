@@ -26,7 +26,9 @@ async fn main() -> Result<()> {
     let cfg = Config::from_env()?;
 
     if cfg.admin_token.is_none() {
-        warn!("ADMIN_TOKEN is unset; /register endpoints are open (rely on Cloudflare Access if exposed)");
+        warn!(
+            "ADMIN_TOKEN is unset; /register endpoints are open (rely on Cloudflare Access if exposed)"
+        );
     }
     if cfg.mock_dns {
         warn!("MOCK_DNS=true: DNS updates stay in memory and are NOT sent to Cloudflare");
@@ -60,7 +62,10 @@ async fn main() -> Result<()> {
 
     let deleted_on_boot = run_reaper_once(&store, dns.as_ref(), cfg.account_ttl_days).await;
     if deleted_on_boot > 0 {
-        info!(deleted = deleted_on_boot, "startup inactivity reaper removed expired accounts");
+        info!(
+            deleted = deleted_on_boot,
+            "startup inactivity reaper removed expired accounts"
+        );
     }
     spawn_reaper_task(store.clone(), dns.clone(), cfg.account_ttl_days);
 
