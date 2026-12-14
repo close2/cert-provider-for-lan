@@ -18,7 +18,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::db::TxtRecordEntry;
-use crate::dns::DnsProvider;
+use crate::dns::{DnsProvider, challenge_fqdn_for};
 
 #[derive(Clone, Debug)]
 pub struct IssuedCert {
@@ -32,7 +32,6 @@ pub struct IssuedCert {
 pub trait CertIssuer: Send + Sync {
     async fn issue_cert(
         &self,
-        subdomain: &str,
         hostname: &str,
         wildcard: bool,
         dns: &dyn DnsProvider,
@@ -206,7 +205,6 @@ impl LetsEncryptIssuer {
 impl CertIssuer for LetsEncryptIssuer {
     async fn issue_cert(
         &self,
-        subdomain: &str,
         hostname: &str,
         wildcard: bool,
         dns: &dyn DnsProvider,
@@ -237,14 +235,14 @@ impl CertIssuer for LetsEncryptIssuer {
                     .challenge(ChallengeType::Dns01)
                     .ok_or_else(|| anyhow::anyhow!("ACME server offered no dns-01 challenge"))?;
                 let txt_value = challenge.key_authorization().dns_value();
-                dns.push_acme_txt(subdomain, &txt_value, txt_ring).await?;
+                dns.push_acme_txt(hostname, &txt_value, txt_ring).await?;
                 expected_txts.push(txt_value);
                 challenge_urls.push(challenge.url.to_string());
             }
         }
 
         if !expected_txts.is_empty() {
-            let chal_fqdn = dns.challenge_fqdn_for(subdomain);
+            let chal_fqdn = challenge_fqdn_for(hostname);
             self.wait_for_doh_txt(&chal_fqdn, &expected_txts).await;
 
             // Notify ACME server that challenges are ready
@@ -270,7 +268,7 @@ impl CertIssuer for LetsEncryptIssuer {
             .await
             .context("failed polling ACME order readiness")?;
         if status != OrderStatus::Ready {
-            let _ = dns.clear_acme_txt(subdomain, txt_ring).await;
+            let _ = dns.clear_acme_txt(hostname, txt_ring).await;
             bail!("ACME order failed to become ready (status: {status:?})");
         }
 
@@ -285,8 +283,8 @@ impl CertIssuer for LetsEncryptIssuer {
             .await
             .context("failed downloading ACME certificate chain")?;
 
-        if let Err(err) = dns.clear_acme_txt(subdomain, txt_ring).await {
-            warn!(%err, %subdomain, "failed cleaning up ACME TXT records after issuance");
+        if let Err(err) = dns.clear_acme_txt(hostname, txt_ring).await {
+            warn!(%err, %hostname, "failed cleaning up ACME TXT records after issuance");
         }
 
         let expires_at = extract_leaf_not_after(&cert_pem).unwrap_or_else(|| {
@@ -372,7 +370,6 @@ impl MockCertIssuer {
 impl CertIssuer for MockCertIssuer {
     async fn issue_cert(
         &self,
-        subdomain: &str,
         hostname: &str,
         wildcard: bool,
         dns: &dyn DnsProvider,
@@ -383,8 +380,8 @@ impl CertIssuer for MockCertIssuer {
         }
         // Exercise TXT push & cleanup path even in mock mode
         let dummy_txt = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        dns.push_acme_txt(subdomain, dummy_txt, txt_ring).await?;
-        dns.clear_acme_txt(subdomain, txt_ring).await?;
+        dns.push_acme_txt(hostname, dummy_txt, txt_ring).await?;
+        dns.clear_acme_txt(hostname, txt_ring).await?;
 
         let mut domains = vec![hostname.to_string()];
         if wildcard {

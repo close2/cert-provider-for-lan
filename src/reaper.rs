@@ -20,8 +20,8 @@ pub async fn run_reaper_once(store: &AccountStore, dns: &dyn DnsProvider, ttl_da
     let mut deleted = 0usize;
     for rec in expired {
         if let Err(err) = dns
-            .delete_subdomain_records(
-                &rec.subdomain,
+            .delete_host_records(
+                &rec.hostname(dns.base_domain()),
                 rec.host_record_id.as_deref(),
                 rec.wildcard_record_id.as_deref(),
                 &rec.txt_records,

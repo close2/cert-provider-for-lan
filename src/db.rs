@@ -40,6 +40,35 @@ pub struct AccountRecord {
     pub cached_cert: Option<CachedCert>,
     pub created_at: u64,
     pub last_used_at: u64,
+    /// Base domain this account's hostname lives under. `None` (all records written
+    /// before v0.3.0, and new accounts on the default domain) means `BASE_DOMAIN`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_domain: Option<String>,
+}
+
+/// Key in the subdomain index. Accounts on the default `BASE_DOMAIN` keep the bare
+/// subdomain (as before v0.3.0); accounts on an extra base domain are keyed by their
+/// full hostname, so the same label may exist once per base domain.
+pub fn subdomain_index_key(subdomain: &str, base_domain: Option<&str>) -> String {
+    match base_domain {
+        None => subdomain.to_string(),
+        Some(domain) => format!("{subdomain}.{domain}"),
+    }
+}
+
+impl AccountRecord {
+    /// The account's base domain, falling back to the configured default `BASE_DOMAIN`.
+    pub fn domain<'a>(&'a self, default_base_domain: &'a str) -> &'a str {
+        self.base_domain.as_deref().unwrap_or(default_base_domain)
+    }
+
+    pub fn hostname(&self, default_base_domain: &str) -> String {
+        format!("{}.{}", self.subdomain, self.domain(default_base_domain))
+    }
+
+    pub fn index_key(&self) -> String {
+        subdomain_index_key(&self.subdomain, self.base_domain.as_deref())
+    }
 }
 
 #[derive(Debug, Error)]
@@ -103,13 +132,14 @@ impl AccountStore {
             if accounts.len()? as usize >= max_accounts {
                 return Err(DbError::MaxAccountsReached(max_accounts).into());
             }
-            if sub_idx.get(record.subdomain.as_str())?.is_some() {
+            let index_key = record.index_key();
+            if sub_idx.get(index_key.as_str())?.is_some() {
                 return Err(DbError::SubdomainConflict.into());
             }
             let encoded = serde_json::to_vec(record)?;
             accounts.insert(record.username.as_str(), encoded.as_slice())?;
             token_idx.insert(&record.token_hash, record.username.as_str())?;
-            sub_idx.insert(record.subdomain.as_str(), record.username.as_str())?;
+            sub_idx.insert(index_key.as_str(), record.username.as_str())?;
         }
         write_txn.commit()?;
         Ok(())
@@ -124,6 +154,7 @@ impl AccountStore {
         }
     }
 
+    /// Looks up an account by subdomain index key (see [`subdomain_index_key`]).
     pub fn get_by_subdomain(&self, subdomain: &str) -> Result<Option<AccountRecord>> {
         let read_txn = self.db.begin_read()?;
         let sub_idx = read_txn.open_table(SUBDOMAIN_INDEX)?;
@@ -225,7 +256,7 @@ impl AccountStore {
             if let Some(existing) = accounts.remove(username)? {
                 let rec: AccountRecord = serde_json::from_slice(existing.value())?;
                 let _ = token_idx.remove(&rec.token_hash)?;
-                let _ = sub_idx.remove(rec.subdomain.as_str())?;
+                let _ = sub_idx.remove(rec.index_key().as_str())?;
                 true
             } else {
                 false
@@ -253,6 +284,7 @@ impl AccountStore {
         Ok(out)
     }
 
+    /// Checks a subdomain index key (see [`subdomain_index_key`]).
     pub fn subdomain_exists(&self, subdomain: &str) -> Result<bool> {
         let read_txn = self.db.begin_read()?;
         let sub_idx = read_txn.open_table(SUBDOMAIN_INDEX)?;
@@ -275,5 +307,75 @@ impl AccountStore {
             bail!("index count mismatch");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(username: &str, subdomain: &str, base_domain: Option<&str>) -> AccountRecord {
+        AccountRecord {
+            username: username.into(),
+            subdomain: subdomain.into(),
+            token_hash: hash_token(username),
+            ip: "192.168.1.1".parse().unwrap(),
+            wildcard: false,
+            host_record_id: None,
+            wildcard_record_id: None,
+            txt_records: Vec::new(),
+            cached_cert: None,
+            created_at: 1,
+            last_used_at: 1,
+            base_domain: base_domain.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn legacy_record_without_base_domain_deserializes() {
+        // JSON exactly as written by v0.2.0 (no `base_domain` field)
+        let legacy = r#"{"username":"u1","subdomain":"quiet-otter-1a2b","token_hash":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"ip":"192.168.1.5","wildcard":false,"host_record_id":"h1","wildcard_record_id":null,"txt_records":[],"cached_cert":null,"created_at":10,"last_used_at":20}"#;
+        let rec: AccountRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(rec.base_domain, None);
+        assert_eq!(rec.domain("iot.hexe.monster"), "iot.hexe.monster");
+        assert_eq!(
+            rec.hostname("iot.hexe.monster"),
+            "quiet-otter-1a2b.iot.hexe.monster"
+        );
+        assert_eq!(rec.index_key(), "quiet-otter-1a2b");
+        // Default-domain records keep serializing without the new field
+        assert!(!serde_json::to_string(&rec).unwrap().contains("base_domain"));
+    }
+
+    #[test]
+    fn same_label_allowed_once_per_base_domain() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = AccountStore::open(&dir.path().join("state.redb")).unwrap();
+        store
+            .create_account(&record("a", "mqtt", None), 10)
+            .unwrap();
+        store
+            .create_account(&record("b", "mqtt", Some("lan.hexe.monster")), 10)
+            .unwrap();
+        let dup = store
+            .create_account(&record("c", "mqtt", Some("lan.hexe.monster")), 10)
+            .unwrap_err();
+        assert!(matches!(
+            dup.downcast_ref::<DbError>(),
+            Some(DbError::SubdomainConflict)
+        ));
+        assert!(store.subdomain_exists("mqtt.lan.hexe.monster").unwrap());
+        assert_eq!(
+            store
+                .get_by_subdomain("mqtt.lan.hexe.monster")
+                .unwrap()
+                .unwrap()
+                .username,
+            "b"
+        );
+        assert!(store.delete_account("b").unwrap());
+        assert!(!store.subdomain_exists("mqtt.lan.hexe.monster").unwrap());
+        assert!(store.subdomain_exists("mqtt").unwrap());
+        store.ensure_consistent().unwrap();
     }
 }

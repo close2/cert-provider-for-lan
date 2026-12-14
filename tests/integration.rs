@@ -38,7 +38,6 @@ impl CountingIssuer {
 impl CertIssuer for CountingIssuer {
     async fn issue_cert(
         &self,
-        subdomain: &str,
         hostname: &str,
         wildcard: bool,
         dns: &dyn DnsProvider,
@@ -46,7 +45,7 @@ impl CertIssuer for CountingIssuer {
     ) -> Result<IssuedCert> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner
-            .issue_cert(subdomain, hostname, wildcard, dns, txt_ring)
+            .issue_cert(hostname, wildcard, dns, txt_ring)
             .await
     }
 }
@@ -62,9 +61,27 @@ async fn spawn_test_server(
     Arc<InMemoryDns>,
     Arc<CountingIssuer>,
 ) {
+    spawn_test_server_with_domains(admin_token, sync_wait, issuer_delay, &[]).await
+}
+
+async fn spawn_test_server_with_domains(
+    admin_token: Option<&str>,
+    sync_wait: Duration,
+    issuer_delay: Duration,
+    extra_domains: &[&str],
+) -> (
+    String,
+    TempDir,
+    Arc<AccountStore>,
+    Arc<InMemoryDns>,
+    Arc<CountingIssuer>,
+) {
     let dir = TempDir::new().unwrap();
     let store = Arc::new(AccountStore::open(&dir.path().join("state.redb")).unwrap());
-    let dns = Arc::new(InMemoryDns::new("iot.hexe.monster"));
+    let dns = Arc::new(
+        InMemoryDns::new("iot.hexe.monster")
+            .with_extra_domains(extra_domains.iter().map(|d| d.to_string())),
+    );
     let issuer = Arc::new(CountingIssuer::new(issuer_delay));
 
     let state = AppState::new(
@@ -468,4 +485,371 @@ async fn delete_own_and_admin_accounts() {
         .await
         .unwrap();
     assert_eq!(cert_after2.status(), StatusCode::UNAUTHORIZED);
+}
+
+async fn register_json(
+    client: &Client,
+    base: &str,
+    admin: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut req = client.post(format!("{base}/register")).json(&body);
+    if let Some(tok) = admin {
+        req = req.bearer_auth(tok);
+    }
+    let r = req.send().await.unwrap();
+    let status = r.status();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn named_host_on_extra_domain_full_lifecycle() {
+    let (base, _dir, store, dns, _issuer) = spawn_test_server_with_domains(
+        Some("adm"),
+        Duration::from_secs(5),
+        Duration::ZERO,
+        &["lan.hexe.monster"],
+    )
+    .await;
+    let client = Client::new();
+
+    let (status, reg) = register_json(
+        &client,
+        &base,
+        Some("adm"),
+        json!({ "ip": "10.0.120.30", "name": "MQTT", "domain": "LAN.hexe.monster.", "wildcard": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{reg}");
+    assert_eq!(reg["hostname"], "mqtt.lan.hexe.monster");
+    assert_eq!(reg["subdomain"], "mqtt");
+    assert_eq!(reg["fulldomain"], "_acme-challenge.mqtt.lan.hexe.monster");
+    assert_eq!(reg["wildcard"], true);
+    assert_eq!(
+        dns.get_address("mqtt.lan.hexe.monster")
+            .await
+            .unwrap()
+            .to_string(),
+        "10.0.120.30"
+    );
+    assert!(dns.get_address("*.mqtt.lan.hexe.monster").await.is_some());
+    assert!(dns.get_address("mqtt.iot.hexe.monster").await.is_none());
+
+    let username = reg["username"].as_str().unwrap();
+    let token = reg["password"].as_str().unwrap();
+    let rec = store.get_by_username(username).unwrap().unwrap();
+    assert_eq!(rec.base_domain.as_deref(), Some("lan.hexe.monster"));
+
+    // Certificate is issued for the named host (+ wildcard)
+    let r = client
+        .get(format!("{base}/v1/cert"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let cert: Value = r.json().await.unwrap();
+    assert_eq!(cert["hostname"], "mqtt.lan.hexe.monster");
+    let (_, pem) =
+        x509_parser::pem::parse_x509_pem(cert["cert_pem"].as_str().unwrap().as_bytes()).unwrap();
+    let (_, parsed) = x509_parser::parse_x509_certificate(&pem.contents).unwrap();
+    let sans: Vec<String> = parsed
+        .subject_alternative_name()
+        .unwrap()
+        .unwrap()
+        .value
+        .general_names
+        .iter()
+        .map(|n| n.to_string())
+        .collect();
+    assert!(
+        sans.iter().any(|n| n.contains("mqtt.lan.hexe.monster")),
+        "{sans:?}"
+    );
+    assert!(
+        sans.iter().any(|n| n.contains("*.mqtt.lan.hexe.monster")),
+        "{sans:?}"
+    );
+
+    // PUT /v1/ip moves the named host
+    let upd = client
+        .put(format!("{base}/v1/ip"))
+        .bearer_auth(token)
+        .json(&json!({ "ip": "10.0.120.31" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upd.status(), StatusCode::OK);
+    assert_eq!(
+        upd.json::<Value>().await.unwrap()["hostname"],
+        "mqtt.lan.hexe.monster"
+    );
+    assert_eq!(
+        dns.get_address("mqtt.lan.hexe.monster")
+            .await
+            .unwrap()
+            .to_string(),
+        "10.0.120.31"
+    );
+
+    // acme-dns compatible /update writes the TXT under the named host
+    let t = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+    let ok = client
+        .post(format!("{base}/update"))
+        .header("X-Api-User", username)
+        .header("X-Api-Key", token)
+        .json(&json!({ "subdomain": "mqtt", "txt": t }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(
+        dns.get_txt_values("_acme-challenge.mqtt.lan.hexe.monster")
+            .await,
+        vec![t]
+    );
+
+    // Admin delete by full hostname removes DNS records and the account
+    let del = client
+        .delete(format!("{base}/v1/account/mqtt.lan.hexe.monster"))
+        .bearer_auth("adm")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+    assert_eq!(
+        del.json::<Value>().await.unwrap()["hostname"],
+        "mqtt.lan.hexe.monster"
+    );
+    assert!(dns.get_address("mqtt.lan.hexe.monster").await.is_none());
+    assert!(dns.get_address("*.mqtt.lan.hexe.monster").await.is_none());
+    assert!(
+        dns.get_txt_values("_acme-challenge.mqtt.lan.hexe.monster")
+            .await
+            .is_empty()
+    );
+    assert!(store.get_by_username(username).unwrap().is_none());
+    store.ensure_consistent().unwrap();
+}
+
+#[tokio::test]
+async fn named_hosts_uniqueness_per_domain_and_admin_delete_targeting() {
+    let (base, _dir, store, dns, _issuer) = spawn_test_server_with_domains(
+        Some("adm"),
+        Duration::from_secs(5),
+        Duration::ZERO,
+        &["lan.hexe.monster"],
+    )
+    .await;
+    let client = Client::new();
+
+    // Name on the default BASE_DOMAIN (no `domain` given)
+    let (s1, r1) = register_json(
+        &client,
+        &base,
+        Some("adm"),
+        json!({ "ip": "192.168.1.10", "name": "mqtt" }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::CREATED);
+    assert_eq!(r1["hostname"], "mqtt.iot.hexe.monster");
+    let rec1 = store
+        .get_by_username(r1["username"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec1.base_domain, None);
+
+    // Same label under the extra domain is a different host -> allowed
+    let (s2, r2) = register_json(
+        &client,
+        &base,
+        Some("adm"),
+        json!({ "ip": "192.168.1.11", "name": "mqtt", "domain": "lan.hexe.monster" }),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::CREATED);
+    assert_eq!(r2["hostname"], "mqtt.lan.hexe.monster");
+
+    // Duplicates (also case-insensitive / explicit default domain) -> 409, DNS untouched
+    for body in [
+        json!({ "ip": "192.168.1.99", "name": "mqtt" }),
+        json!({ "ip": "192.168.1.99", "name": "MQTT", "domain": "iot.hexe.monster" }),
+        json!({ "ip": "192.168.1.99", "name": "mqtt", "domain": "lan.hexe.monster" }),
+    ] {
+        let (s, v) = register_json(&client, &base, Some("adm"), body).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("already exists"));
+    }
+    assert_eq!(
+        dns.get_address("mqtt.iot.hexe.monster")
+            .await
+            .unwrap()
+            .to_string(),
+        "192.168.1.10"
+    );
+    assert_eq!(
+        dns.get_address("mqtt.lan.hexe.monster")
+            .await
+            .unwrap()
+            .to_string(),
+        "192.168.1.11"
+    );
+
+    // Random slug under the extra domain
+    let (s3, r3) = register_json(
+        &client,
+        &base,
+        Some("adm"),
+        json!({ "ip": "192.168.1.12", "domain": "lan.hexe.monster" }),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::CREATED);
+    assert!(
+        r3["hostname"]
+            .as_str()
+            .unwrap()
+            .ends_with(".lan.hexe.monster")
+    );
+    assert_ne!(r3["subdomain"], "mqtt");
+
+    // Path-style registration with query params
+    let r = client
+        .post(format!(
+            "{base}/register/192.168.1.13?name=homeassistant&domain=lan.hexe.monster"
+        ))
+        .bearer_auth("adm")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["hostname"],
+        "homeassistant.lan.hexe.monster"
+    );
+
+    // Admin delete by bare label only addresses the default BASE_DOMAIN host
+    let del = client
+        .delete(format!("{base}/v1/account/mqtt"))
+        .bearer_auth("adm")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+    assert_eq!(
+        del.json::<Value>().await.unwrap()["hostname"],
+        "mqtt.iot.hexe.monster"
+    );
+    assert!(dns.get_address("mqtt.iot.hexe.monster").await.is_none());
+    assert!(dns.get_address("mqtt.lan.hexe.monster").await.is_some());
+
+    // Name is free again on the default domain after deletion
+    let (s4, _) = register_json(
+        &client,
+        &base,
+        Some("adm"),
+        json!({ "ip": "192.168.1.14", "name": "mqtt" }),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::CREATED);
+
+    // Reaper cleans up named extra-domain hosts via their own domain
+    let u2 = r2["username"].as_str().unwrap();
+    store
+        .update_account(u2, |rec| {
+            rec.last_used_at = now_unix() - 731 * 86_400;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(run_reaper_once(&store, dns.as_ref(), 730).await, 1);
+    assert!(dns.get_address("mqtt.lan.hexe.monster").await.is_none());
+    assert!(store.get_by_username(u2).unwrap().is_none());
+    store.ensure_consistent().unwrap();
+}
+
+#[tokio::test]
+async fn named_registration_rejections() {
+    let (base, _dir, store, _dns, _issuer) = spawn_test_server_with_domains(
+        Some("adm"),
+        Duration::from_secs(5),
+        Duration::ZERO,
+        &["lan.hexe.monster"],
+    )
+    .await;
+    let client = Client::new();
+
+    // Choosing a name does not bypass the ADMIN_TOKEN gate on registration
+    let (s, _) = register_json(
+        &client,
+        &base,
+        None,
+        json!({ "ip": "192.168.1.10", "name": "mqtt" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = register_json(
+        &client,
+        &base,
+        Some("wrong"),
+        json!({ "ip": "192.168.1.10", "name": "mqtt" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // Invalid labels -> 400
+    for name in ["-mqtt", "mqtt-", "mq.tt", "mq_tt", "*", "", &"a".repeat(64)] {
+        let (s, v) = register_json(
+            &client,
+            &base,
+            Some("adm"),
+            json!({ "ip": "192.168.1.10", "name": name }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "name {name:?}: {v}");
+    }
+
+    // Unknown / unconfigured / parent domains -> 400
+    for domain in [
+        "wan.hexe.monster",
+        "hexe.monster",
+        "x.lan.hexe.monster",
+        "evil.com",
+    ] {
+        let (s, v) = register_json(
+            &client,
+            &base,
+            Some("adm"),
+            json!({ "ip": "192.168.1.10", "name": "mqtt", "domain": domain }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "domain {domain}: {v}");
+        assert!(v["error"].as_str().unwrap().contains("unknown domain"));
+    }
+    assert_eq!(store.count_accounts().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn extra_domain_rejected_when_not_configured_but_names_work_without_admin_token() {
+    // No EXTRA_BASE_DOMAINS, no ADMIN_TOKEN (registration open, e.g. behind Cloudflare Access)
+    let (base, _dir, _store, _dns, _issuer) =
+        spawn_test_server(None, Duration::from_secs(5), Duration::ZERO).await;
+    let client = Client::new();
+
+    let (s, v) = register_json(
+        &client,
+        &base,
+        None,
+        json!({ "ip": "192.168.1.10", "name": "mqtt", "domain": "lan.hexe.monster" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+
+    let (s, v) = register_json(
+        &client,
+        &base,
+        None,
+        json!({ "ip": "192.168.1.10", "name": "mqtt" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["hostname"], "mqtt.iot.hexe.monster");
 }

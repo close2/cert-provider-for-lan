@@ -40,13 +40,19 @@ async fn main() -> Result<()> {
     let store = Arc::new(AccountStore::open(&cfg.data_dir.join("state.redb"))?);
 
     let dns: Arc<dyn DnsProvider> = if cfg.mock_dns {
-        Arc::new(InMemoryDns::new(cfg.base_domain.clone()))
+        Arc::new(
+            InMemoryDns::new(cfg.base_domain.clone())
+                .with_extra_domains(cfg.extra_base_domains.clone()),
+        )
     } else {
-        Arc::new(CloudflareDns::new(
-            cfg.cf_api_token.clone(),
-            cfg.cf_zone_id.clone(),
-            cfg.base_domain.clone(),
-        )?)
+        Arc::new(
+            CloudflareDns::new(
+                cfg.cf_api_token.clone(),
+                cfg.cf_zone_id.clone(),
+                cfg.base_domain.clone(),
+            )?
+            .with_extra_domains(cfg.extra_base_domains.clone()),
+        )
     };
 
     let issuer: Arc<dyn CertIssuer> = if cfg.mock_acme {
@@ -86,6 +92,7 @@ async fn main() -> Result<()> {
     info!(
         listen = %cfg.listen_addr,
         base_domain = %cfg.base_domain,
+        extra_base_domains = ?cfg.extra_base_domains,
         default_wildcard = cfg.default_wildcard,
         account_ttl_days = cfg.account_ttl_days,
         "cert-provider listening"

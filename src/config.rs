@@ -8,6 +8,8 @@ pub struct Config {
     pub listen_addr: SocketAddr,
     pub data_dir: PathBuf,
     pub base_domain: String,
+    /// Additional base domains (same Cloudflare zone) accounts may be registered under.
+    pub extra_base_domains: Vec<String>,
     pub cf_api_token: String,
     pub cf_zone_id: String,
     pub admin_token: Option<String>,
@@ -34,7 +36,10 @@ impl Config {
 
         let raw_base_domain = std::env::var("BASE_DOMAIN")
             .context("BASE_DOMAIN is required (e.g. iot.hexe.monster)")?;
-        let base_domain = normalize_domain(&raw_base_domain)?;
+        let base_domain = normalize_domain(&raw_base_domain).context("invalid BASE_DOMAIN")?;
+        let extra_base_domains = parse_domain_list(&env_or("EXTRA_BASE_DOMAINS", ""))
+            .context("invalid EXTRA_BASE_DOMAINS")?;
+        validate_base_domains(&base_domain, &extra_base_domains)?;
 
         let mock_dns = parse_bool_env("MOCK_DNS", false)?;
         let mock_acme = parse_bool_env("MOCK_ACME", false)?;
@@ -77,6 +82,7 @@ impl Config {
             listen_addr,
             data_dir,
             base_domain,
+            extra_base_domains,
             cf_api_token,
             cf_zone_id,
             admin_token,
@@ -99,15 +105,44 @@ impl Config {
 pub fn normalize_domain(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_matches('.').to_ascii_lowercase();
     if trimmed.is_empty() || !trimmed.contains('.') {
-        bail!("BASE_DOMAIN must be a valid domain name");
+        bail!("'{raw}' is not a valid domain name");
     }
     if trimmed
         .chars()
         .any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '.'))
+        || trimmed.split('.').any(str::is_empty)
     {
-        bail!("BASE_DOMAIN contains invalid characters");
+        bail!("domain '{raw}' contains invalid characters or empty labels");
     }
     Ok(trimmed)
+}
+
+/// Parses a comma-separated list of domains (empty entries ignored).
+pub fn parse_domain_list(raw: &str) -> Result<Vec<String>> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_domain)
+        .collect()
+}
+
+/// Rejects duplicate base domains and base domains nested inside one another
+/// (which would let a slug/name under one collide with a host under another).
+pub fn validate_base_domains(base_domain: &str, extra: &[String]) -> Result<()> {
+    let all: Vec<&str> = std::iter::once(base_domain)
+        .chain(extra.iter().map(String::as_str))
+        .collect();
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[i + 1..] {
+            if a == b {
+                bail!("base domain '{a}' is configured more than once");
+            }
+            if a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}")) {
+                bail!("base domains '{a}' and '{b}' must not be nested inside one another");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -136,5 +171,39 @@ fn parse_u64_env(key: &str, default: u64) -> Result<u64> {
             .parse::<u64>()
             .with_context(|| format!("invalid integer for {key}")),
         _ => Ok(default),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domain_list_parsing_and_validation() {
+        assert_eq!(
+            parse_domain_list(" LAN.hexe.monster. , ,x.example.org").unwrap(),
+            vec!["lan.hexe.monster".to_string(), "x.example.org".to_string()]
+        );
+        assert!(parse_domain_list("").unwrap().is_empty());
+        assert!(parse_domain_list("lan.hexe.monster,bad_domain.org").is_err());
+        assert!(parse_domain_list("nodot").is_err());
+
+        let base = "iot.hexe.monster";
+        assert!(validate_base_domains(base, &[]).is_ok());
+        assert!(validate_base_domains(base, &["lan.hexe.monster".into()]).is_ok());
+        // duplicates
+        assert!(validate_base_domains(base, &["iot.hexe.monster".into()]).is_err());
+        assert!(
+            validate_base_domains(
+                base,
+                &["lan.hexe.monster".into(), "lan.hexe.monster".into()]
+            )
+            .is_err()
+        );
+        // nesting in either direction
+        assert!(validate_base_domains(base, &["x.iot.hexe.monster".into()]).is_err());
+        assert!(validate_base_domains(base, &["hexe.monster".into()]).is_err());
+        // shared suffix without label boundary is fine
+        assert!(validate_base_domains(base, &["xiot.hexe.monster".into()]).is_ok());
     }
 }

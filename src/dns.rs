@@ -21,21 +21,27 @@ pub fn validate_acme_txt(txt: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// FQDN of the ACME `dns-01` challenge TXT record for `hostname`.
+pub fn challenge_fqdn_for(hostname: &str) -> String {
+    format!("_acme-challenge.{hostname}")
+}
+
+/// DNS backend. All record operations take the account's fully-qualified hostname
+/// (`<subdomain>.<one of base_domains()>`) and must refuse anything outside the
+/// configured base domains.
 #[async_trait]
 pub trait DnsProvider: Send + Sync {
-    fn base_domain(&self) -> &str;
+    /// All configured base domains; the first entry is the default `BASE_DOMAIN`.
+    fn base_domains(&self) -> &[String];
 
-    fn hostname_for(&self, subdomain: &str) -> String {
-        format!("{subdomain}.{}", self.base_domain())
-    }
-
-    fn challenge_fqdn_for(&self, subdomain: &str) -> String {
-        format!("_acme-challenge.{subdomain}.{}", self.base_domain())
+    /// The default `BASE_DOMAIN`.
+    fn base_domain(&self) -> &str {
+        &self.base_domains()[0]
     }
 
     async fn sync_ip(
         &self,
-        subdomain: &str,
+        hostname: &str,
         ip: IpAddr,
         wildcard: bool,
         host_record_id: &mut Option<String>,
@@ -44,23 +50,23 @@ pub trait DnsProvider: Send + Sync {
 
     async fn push_acme_txt(
         &self,
-        subdomain: &str,
+        hostname: &str,
         txt: &str,
         ring: &mut Vec<TxtRecordEntry>,
     ) -> Result<()>;
 
-    async fn clear_acme_txt(&self, subdomain: &str, ring: &mut Vec<TxtRecordEntry>) -> Result<()>;
+    async fn clear_acme_txt(&self, hostname: &str, ring: &mut Vec<TxtRecordEntry>) -> Result<()>;
 
-    async fn delete_subdomain_records(
+    async fn delete_host_records(
         &self,
-        subdomain: &str,
+        hostname: &str,
         host_record_id: Option<&str>,
         wildcard_record_id: Option<&str>,
         ring: &[TxtRecordEntry],
     ) -> Result<()>;
 }
 
-/// Ensures every DNS record name modified or deleted stays strictly inside `.<base_domain>`.
+/// Ensures a DNS record name stays strictly inside `.<base_domain>`.
 pub fn ensure_within_base_domain(fqdn: &str, base_domain: &str) -> Result<()> {
     let fqdn_lc = fqdn.trim_end_matches('.').to_ascii_lowercase();
     let base_lc = base_domain.trim_end_matches('.').to_ascii_lowercase();
@@ -71,12 +77,27 @@ pub fn ensure_within_base_domain(fqdn: &str, base_domain: &str) -> Result<()> {
     Ok(())
 }
 
+/// Ensures every DNS record name modified or deleted stays strictly inside one of the
+/// configured base domains (`BASE_DOMAIN` + `EXTRA_BASE_DOMAINS`).
+pub fn ensure_within_base_domains(fqdn: &str, base_domains: &[String]) -> Result<()> {
+    if base_domains
+        .iter()
+        .any(|d| ensure_within_base_domain(fqdn, d).is_ok())
+    {
+        return Ok(());
+    }
+    bail!(
+        "refusing DNS operation on '{fqdn}' outside configured base domains [{}]",
+        base_domains.join(", ")
+    );
+}
+
 pub struct CloudflareDns {
     client: Client,
     api_base: String,
     api_token: String,
     zone_id: String,
-    base_domain: String,
+    base_domains: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -146,8 +167,14 @@ impl CloudflareDns {
             api_base: api_base.trim_end_matches('/').to_string(),
             api_token,
             zone_id,
-            base_domain,
+            base_domains: vec![base_domain],
         })
+    }
+
+    /// Additional base domains (same Cloudflare zone) accounts may be placed under.
+    pub fn with_extra_domains(mut self, extra: impl IntoIterator<Item = String>) -> Self {
+        self.base_domains.extend(extra);
+        self
     }
 
     async fn upsert_address_record(
@@ -156,7 +183,7 @@ impl CloudflareDns {
         ip: IpAddr,
         record_id: &mut Option<String>,
     ) -> Result<()> {
-        ensure_within_base_domain(fqdn, &self.base_domain)?;
+        ensure_within_base_domains(fqdn, &self.base_domains)?;
         let record_type = match ip {
             IpAddr::V4(_) => "A",
             IpAddr::V6(_) => "AAAA",
@@ -217,7 +244,7 @@ impl CloudflareDns {
     }
 
     async fn create_record(&self, payload: &CfUpsertRecord<'_>) -> Result<CfDnsRecord> {
-        ensure_within_base_domain(payload.name, &self.base_domain)?;
+        ensure_within_base_domains(payload.name, &self.base_domains)?;
         let url = format!("{}/zones/{}/dns_records", self.api_base, self.zone_id);
         let resp = self
             .client
@@ -235,7 +262,7 @@ impl CloudflareDns {
         fqdn: &str,
         record_type: Option<&str>,
     ) -> Result<Vec<CfDnsRecord>> {
-        ensure_within_base_domain(fqdn, &self.base_domain)?;
+        ensure_within_base_domains(fqdn, &self.base_domains)?;
         let url = format!("{}/zones/{}/dns_records", self.api_base, self.zone_id);
         let mut req = self
             .client
@@ -294,19 +321,19 @@ async fn parse_cf_response<T: for<'de> Deserialize<'de>>(resp: reqwest::Response
 
 #[async_trait]
 impl DnsProvider for CloudflareDns {
-    fn base_domain(&self) -> &str {
-        &self.base_domain
+    fn base_domains(&self) -> &[String] {
+        &self.base_domains
     }
 
     async fn sync_ip(
         &self,
-        subdomain: &str,
+        hostname: &str,
         ip: IpAddr,
         wildcard: bool,
         host_record_id: &mut Option<String>,
         wildcard_record_id: &mut Option<String>,
     ) -> Result<()> {
-        let host_fqdn = self.hostname_for(subdomain);
+        let host_fqdn = hostname.to_string();
         self.upsert_address_record(&host_fqdn, ip, host_record_id)
             .await?;
 
@@ -322,15 +349,15 @@ impl DnsProvider for CloudflareDns {
 
     async fn push_acme_txt(
         &self,
-        subdomain: &str,
+        hostname: &str,
         txt: &str,
         ring: &mut Vec<TxtRecordEntry>,
     ) -> Result<()> {
         if !validate_acme_txt(txt) {
             bail!("invalid ACME TXT value");
         }
-        let fqdn = self.challenge_fqdn_for(subdomain);
-        ensure_within_base_domain(&fqdn, &self.base_domain)?;
+        let fqdn = challenge_fqdn_for(hostname);
+        ensure_within_base_domains(&fqdn, &self.base_domains)?;
 
         // Avoid duplicating identical value
         if ring.iter().any(|e| e.value == txt) {
@@ -362,9 +389,9 @@ impl DnsProvider for CloudflareDns {
         Ok(())
     }
 
-    async fn clear_acme_txt(&self, subdomain: &str, ring: &mut Vec<TxtRecordEntry>) -> Result<()> {
-        let fqdn = self.challenge_fqdn_for(subdomain);
-        ensure_within_base_domain(&fqdn, &self.base_domain)?;
+    async fn clear_acme_txt(&self, hostname: &str, ring: &mut Vec<TxtRecordEntry>) -> Result<()> {
+        let fqdn = challenge_fqdn_for(hostname);
+        ensure_within_base_domains(&fqdn, &self.base_domains)?;
         for entry in ring.drain(..) {
             self.delete_record_id(&entry.record_id).await?;
         }
@@ -374,19 +401,19 @@ impl DnsProvider for CloudflareDns {
         Ok(())
     }
 
-    async fn delete_subdomain_records(
+    async fn delete_host_records(
         &self,
-        subdomain: &str,
+        hostname: &str,
         host_record_id: Option<&str>,
         wildcard_record_id: Option<&str>,
         ring: &[TxtRecordEntry],
     ) -> Result<()> {
-        let host_fqdn = self.hostname_for(subdomain);
+        let host_fqdn = hostname.to_string();
         let wild_fqdn = format!("*.{host_fqdn}");
-        let chal_fqdn = self.challenge_fqdn_for(subdomain);
-        ensure_within_base_domain(&host_fqdn, &self.base_domain)?;
-        ensure_within_base_domain(&wild_fqdn, &self.base_domain)?;
-        ensure_within_base_domain(&chal_fqdn, &self.base_domain)?;
+        let chal_fqdn = challenge_fqdn_for(hostname);
+        ensure_within_base_domains(&host_fqdn, &self.base_domains)?;
+        ensure_within_base_domains(&wild_fqdn, &self.base_domains)?;
+        ensure_within_base_domains(&chal_fqdn, &self.base_domains)?;
 
         if let Some(id) = host_record_id {
             self.delete_record_id(id).await?;
@@ -410,7 +437,7 @@ impl DnsProvider for CloudflareDns {
 /// Thread-safe in-memory DNS mock for local testing and unit tests.
 #[derive(Clone, Debug)]
 pub struct InMemoryDns {
-    base_domain: String,
+    base_domains: Vec<String>,
     state: Arc<Mutex<InMemoryDnsState>>,
 }
 
@@ -424,9 +451,15 @@ pub struct InMemoryDnsState {
 impl InMemoryDns {
     pub fn new(base_domain: impl Into<String>) -> Self {
         Self {
-            base_domain: base_domain.into(),
+            base_domains: vec![base_domain.into()],
             state: Arc::new(Mutex::new(InMemoryDnsState::default())),
         }
+    }
+
+    /// Additional base domains accounts may be placed under.
+    pub fn with_extra_domains(mut self, extra: impl IntoIterator<Item = String>) -> Self {
+        self.base_domains.extend(extra);
+        self
     }
 
     pub async fn get_address(&self, fqdn: &str) -> Option<IpAddr> {
@@ -446,22 +479,22 @@ impl InMemoryDns {
 
 #[async_trait]
 impl DnsProvider for InMemoryDns {
-    fn base_domain(&self) -> &str {
-        &self.base_domain
+    fn base_domains(&self) -> &[String] {
+        &self.base_domains
     }
 
     async fn sync_ip(
         &self,
-        subdomain: &str,
+        hostname: &str,
         ip: IpAddr,
         wildcard: bool,
         host_record_id: &mut Option<String>,
         wildcard_record_id: &mut Option<String>,
     ) -> Result<()> {
-        let host_fqdn = self.hostname_for(subdomain);
+        let host_fqdn = hostname.to_string();
         let wild_fqdn = format!("*.{host_fqdn}");
-        ensure_within_base_domain(&host_fqdn, &self.base_domain)?;
-        ensure_within_base_domain(&wild_fqdn, &self.base_domain)?;
+        ensure_within_base_domains(&host_fqdn, &self.base_domains)?;
+        ensure_within_base_domains(&wild_fqdn, &self.base_domains)?;
 
         let mut st = self.state.lock().await;
         st.addresses.insert(host_fqdn.clone(), ip);
@@ -484,15 +517,15 @@ impl DnsProvider for InMemoryDns {
 
     async fn push_acme_txt(
         &self,
-        subdomain: &str,
+        hostname: &str,
         txt: &str,
         ring: &mut Vec<TxtRecordEntry>,
     ) -> Result<()> {
         if !validate_acme_txt(txt) {
             bail!("invalid ACME TXT value");
         }
-        let fqdn = self.challenge_fqdn_for(subdomain);
-        ensure_within_base_domain(&fqdn, &self.base_domain)?;
+        let fqdn = challenge_fqdn_for(hostname);
+        ensure_within_base_domains(&fqdn, &self.base_domains)?;
 
         let mut st = self.state.lock().await;
         if ring.iter().any(|e| e.value == txt) {
@@ -514,27 +547,27 @@ impl DnsProvider for InMemoryDns {
         Ok(())
     }
 
-    async fn clear_acme_txt(&self, subdomain: &str, ring: &mut Vec<TxtRecordEntry>) -> Result<()> {
-        let fqdn = self.challenge_fqdn_for(subdomain);
-        ensure_within_base_domain(&fqdn, &self.base_domain)?;
+    async fn clear_acme_txt(&self, hostname: &str, ring: &mut Vec<TxtRecordEntry>) -> Result<()> {
+        let fqdn = challenge_fqdn_for(hostname);
+        ensure_within_base_domains(&fqdn, &self.base_domains)?;
         ring.clear();
         self.state.lock().await.txt_records.remove(&fqdn);
         Ok(())
     }
 
-    async fn delete_subdomain_records(
+    async fn delete_host_records(
         &self,
-        subdomain: &str,
+        hostname: &str,
         _host_record_id: Option<&str>,
         _wildcard_record_id: Option<&str>,
         _ring: &[TxtRecordEntry],
     ) -> Result<()> {
-        let host_fqdn = self.hostname_for(subdomain);
+        let host_fqdn = hostname.to_string();
         let wild_fqdn = format!("*.{host_fqdn}");
-        let chal_fqdn = self.challenge_fqdn_for(subdomain);
-        ensure_within_base_domain(&host_fqdn, &self.base_domain)?;
-        ensure_within_base_domain(&wild_fqdn, &self.base_domain)?;
-        ensure_within_base_domain(&chal_fqdn, &self.base_domain)?;
+        let chal_fqdn = challenge_fqdn_for(hostname);
+        ensure_within_base_domains(&host_fqdn, &self.base_domains)?;
+        ensure_within_base_domains(&wild_fqdn, &self.base_domains)?;
+        ensure_within_base_domains(&chal_fqdn, &self.base_domains)?;
 
         let mut st = self.state.lock().await;
         st.addresses.remove(&host_fqdn);
@@ -569,6 +602,47 @@ mod tests {
         assert!(ensure_within_base_domain("hexe.monster", "iot.hexe.monster").is_err());
         assert!(ensure_within_base_domain("www.hexe.monster", "iot.hexe.monster").is_err());
         assert!(ensure_within_base_domain("evil-iot.hexe.monster", "iot.hexe.monster").is_err());
+    }
+
+    #[test]
+    fn multi_base_domain_suffix_guard() {
+        let domains = vec![
+            "iot.hexe.monster".to_string(),
+            "lan.hexe.monster".to_string(),
+        ];
+        assert!(ensure_within_base_domains("quiet-otter-1a2b.iot.hexe.monster", &domains).is_ok());
+        assert!(ensure_within_base_domains("mqtt.lan.hexe.monster", &domains).is_ok());
+        assert!(ensure_within_base_domains("*.mqtt.lan.hexe.monster", &domains).is_ok());
+        assert!(
+            ensure_within_base_domains("_acme-challenge.mqtt.lan.hexe.monster", &domains).is_ok()
+        );
+        assert!(ensure_within_base_domains("MQTT.LAN.HEXE.MONSTER.", &domains).is_ok());
+
+        assert!(ensure_within_base_domains("lan.hexe.monster", &domains).is_err());
+        assert!(ensure_within_base_domains("iot.hexe.monster", &domains).is_err());
+        assert!(ensure_within_base_domains("hexe.monster", &domains).is_err());
+        assert!(ensure_within_base_domains("mqtt.wan.hexe.monster", &domains).is_err());
+        assert!(ensure_within_base_domains("evil-lan.hexe.monster", &domains).is_err());
+        assert!(ensure_within_base_domains("mqtt.lan.hexe.monster.evil.com", &domains).is_err());
+        // Only BASE_DOMAIN configured -> extra domain refused
+        assert!(ensure_within_base_domains("mqtt.lan.hexe.monster", &domains[..1]).is_err());
+    }
+
+    #[tokio::test]
+    async fn in_memory_dns_refuses_unconfigured_domain() {
+        let dns = InMemoryDns::new("iot.hexe.monster");
+        let ip: IpAddr = "192.168.1.2".parse().unwrap();
+        let (mut h, mut w) = (None, None);
+        assert!(
+            dns.sync_ip("mqtt.lan.hexe.monster", ip, false, &mut h, &mut w)
+                .await
+                .is_err()
+        );
+        let dns = dns.with_extra_domains(["lan.hexe.monster".to_string()]);
+        dns.sync_ip("mqtt.lan.hexe.monster", ip, true, &mut h, &mut w)
+            .await
+            .unwrap();
+        assert_eq!(dns.get_address("*.mqtt.lan.hexe.monster").await, Some(ip));
     }
 
     #[test]

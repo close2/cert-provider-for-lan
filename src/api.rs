@@ -22,8 +22,8 @@ use crate::crypto::{
     constant_time_secret_eq, decrypt_private_key, encrypt_private_key, generate_secret_token,
     generate_subdomain_slug, hash_token,
 };
-use crate::db::{AccountRecord, AccountStore, CachedCert, DbError, now_unix};
-use crate::dns::{DnsProvider, validate_acme_txt};
+use crate::db::{AccountRecord, AccountStore, CachedCert, DbError, now_unix, subdomain_index_key};
+use crate::dns::{DnsProvider, challenge_fqdn_for, validate_acme_txt};
 use crate::ip_validation::validate_lan_ip;
 use crate::rate_limit::{RateLimiter, rate_limit_middleware};
 
@@ -41,6 +41,7 @@ pub struct AppState {
     pub allow_cgnat: bool,
     pub sync_cert_wait: Duration,
     in_flight: Arc<Mutex<HashMap<String, InFlightRx>>>,
+    register_lock: Arc<Mutex<()>>,
 }
 
 impl AppState {
@@ -67,6 +68,7 @@ impl AppState {
             allow_cgnat,
             sync_cert_wait,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            register_lock: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -147,12 +149,18 @@ async fn healthz(State(state): State<AppState>) -> Result<impl IntoResponse, Api
 #[derive(Deserialize, Default)]
 struct RegisterQuery {
     wildcard: Option<bool>,
+    name: Option<String>,
+    domain: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct RegisterBody {
     ip: IpAddr,
     wildcard: Option<bool>,
+    /// Optional fixed hostname label (`<name>.<domain>`); random slug when absent.
+    name: Option<String>,
+    /// Optional base domain; must be `BASE_DOMAIN` or one of `EXTRA_BASE_DOMAINS`.
+    domain: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -235,7 +243,7 @@ async fn register_path(
         .parse()
         .map_err(|_| ApiError::bad_request("invalid IP address"))?;
     let wildcard = query.wildcard.unwrap_or(state.default_wildcard);
-    perform_register(state, ip, wildcard).await
+    perform_register(state, ip, wildcard, query.name, query.domain).await
 }
 
 async fn register_body(
@@ -249,15 +257,73 @@ async fn register_body(
         .wildcard
         .or(query.wildcard)
         .unwrap_or(state.default_wildcard);
-    perform_register(state, body.ip, wildcard).await
+    let name = body.name.or(query.name);
+    let domain = body.domain.or(query.domain);
+    perform_register(state, body.ip, wildcard, name, domain).await
+}
+
+/// Validates a user-chosen hostname label: a single lowercase DNS label
+/// matching `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` (input is lowercased first).
+pub fn normalize_host_label(raw: &str) -> Result<String, String> {
+    let label = raw.trim().to_ascii_lowercase();
+    let bytes = label.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= 63
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        && bytes[0] != b'-'
+        && bytes[bytes.len() - 1] != b'-';
+    if valid {
+        Ok(label)
+    } else {
+        Err(format!(
+            "invalid name '{raw}': must be a single DNS label of 1-63 characters [a-z0-9-], not starting or ending with '-'"
+        ))
+    }
+}
+
+/// Resolves the requested base domain. Returns `None` for the default `BASE_DOMAIN`
+/// (stored as `None` for backwards compatibility) or `Some(extra_domain)`.
+fn resolve_register_domain(
+    state: &AppState,
+    requested: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let wanted = raw.trim_end_matches('.').to_ascii_lowercase();
+    let domains = state.dns.base_domains();
+    if wanted == state.dns.base_domain() {
+        return Ok(None);
+    }
+    if domains.iter().skip(1).any(|d| *d == wanted) {
+        return Ok(Some(wanted));
+    }
+    Err(ApiError::bad_request(format!(
+        "unknown domain '{raw}'; configured base domains: {}",
+        domains.join(", ")
+    )))
 }
 
 async fn perform_register(
     state: AppState,
     ip: IpAddr,
     wildcard: bool,
+    name: Option<String>,
+    domain: Option<String>,
 ) -> Result<(StatusCode, Json<RegisterResponse>), ApiError> {
     validate_lan_ip(ip, state.allow_cgnat).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let base_domain = resolve_register_domain(&state, domain.as_deref())?;
+    let chosen_name = name
+        .as_deref()
+        .map(normalize_host_label)
+        .transpose()
+        .map_err(ApiError::bad_request)?;
+
+    // Serialize registrations so the "name free?" check, DNS creation and DB insert
+    // are atomic: a losing concurrent request must never touch the winner's DNS records.
+    let _register_guard = state.register_lock.lock().await;
 
     if state.store.count_accounts()? >= state.max_accounts {
         return Err(ApiError::new(
@@ -266,23 +332,49 @@ async fn perform_register(
         ));
     }
 
-    let mut subdomain = None;
-    for _ in 0..16 {
-        let candidate = generate_subdomain_slug();
-        if !state.store.subdomain_exists(&candidate)? {
-            subdomain = Some(candidate);
-            break;
+    let subdomain = match chosen_name {
+        Some(label) => {
+            if state
+                .store
+                .subdomain_exists(&subdomain_index_key(&label, base_domain.as_deref()))?
+            {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "hostname '{label}.{}' already exists",
+                        base_domain.as_deref().unwrap_or(state.dns.base_domain())
+                    ),
+                ));
+            }
+            label
         }
-    }
-    let subdomain = subdomain
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "failed allocating subdomain"))?;
+        None => {
+            let mut subdomain = None;
+            for _ in 0..16 {
+                let candidate = generate_subdomain_slug();
+                if !state
+                    .store
+                    .subdomain_exists(&subdomain_index_key(&candidate, base_domain.as_deref()))?
+                {
+                    subdomain = Some(candidate);
+                    break;
+                }
+            }
+            subdomain
+                .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "failed allocating subdomain"))?
+        }
+    };
+    let hostname = format!(
+        "{subdomain}.{}",
+        base_domain.as_deref().unwrap_or(state.dns.base_domain())
+    );
 
     let mut host_record_id = None;
     let mut wildcard_record_id = None;
     if let Err(err) = state
         .dns
         .sync_ip(
-            &subdomain,
+            &hostname,
             ip,
             wildcard,
             &mut host_record_id,
@@ -290,7 +382,7 @@ async fn perform_register(
         )
         .await
     {
-        error!(err = %format!("{err:#}"), %subdomain, "Cloudflare DNS sync failed during registration");
+        error!(err = %format!("{err:#}"), %hostname, "Cloudflare DNS sync failed during registration");
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             "failed creating DNS records",
@@ -313,13 +405,14 @@ async fn perform_register(
         cached_cert: None,
         created_at: now,
         last_used_at: now,
+        base_domain,
     };
 
     if let Err(err) = state.store.create_account(&record, state.max_accounts) {
         let _ = state
             .dns
-            .delete_subdomain_records(
-                &subdomain,
+            .delete_host_records(
+                &hostname,
                 record.host_record_id.as_deref(),
                 record.wildcard_record_id.as_deref(),
                 &[],
@@ -328,8 +421,7 @@ async fn perform_register(
         return Err(err.into());
     }
 
-    let hostname = state.dns.hostname_for(&subdomain);
-    let fulldomain = state.dns.challenge_fqdn_for(&subdomain);
+    let fulldomain = challenge_fqdn_for(&hostname);
     info!(%username, %hostname, %ip, wildcard, "registered new device");
 
     Ok((
@@ -386,7 +478,7 @@ async fn get_cert(
         if let Err(err) = state
             .dns
             .sync_ip(
-                &account.subdomain,
+                &account.hostname(state.dns.base_domain()),
                 target_ip,
                 desired_wildcard,
                 &mut host_id,
@@ -426,7 +518,7 @@ async fn get_cert(
                 ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "failed decrypting key")
             })?;
         let resp = CertResponse {
-            hostname: state.dns.hostname_for(&account.subdomain),
+            hostname: account.hostname(state.dns.base_domain()),
             cert_pem: cached.cert_pem.clone(),
             key_pem,
             expires_at: cached.expires_at,
@@ -447,6 +539,7 @@ async fn get_cert(
                     .store
                     .get_by_username(&account.username)?
                     .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "account vanished"))?;
+                let hostname = fresh.hostname(state.dns.base_domain());
                 let cached = fresh.cached_cert.ok_or_else(|| {
                     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "missing issued cert")
                 })?;
@@ -458,7 +551,7 @@ async fn get_cert(
                         )
                     })?;
                 let resp = CertResponse {
-                    hostname: state.dns.hostname_for(&fresh.subdomain),
+                    hostname,
                     cert_pem: cached.cert_pem,
                     key_pem,
                     expires_at: cached.expires_at,
@@ -513,15 +606,14 @@ async fn ensure_issuance_task(
     let state_clone = state.clone();
     let username = account.username.clone();
     let subdomain = account.subdomain.clone();
+    let hostname = account.hostname(state.dns.base_domain());
     let mut txt_ring = account.txt_records.clone();
     let token_owned = token.to_string();
 
     tokio::spawn(async move {
-        let hostname = state_clone.dns.hostname_for(&subdomain);
         let outcome = match state_clone
             .issuer
             .issue_cert(
-                &subdomain,
                 &hostname,
                 desired_wildcard,
                 state_clone.dns.as_ref(),
@@ -598,7 +690,7 @@ async fn update_ip(
     if let Err(err) = state
         .dns
         .sync_ip(
-            &account.subdomain,
+            &account.hostname(state.dns.base_domain()),
             body.ip,
             wildcard,
             &mut host_id,
@@ -625,7 +717,7 @@ async fn update_ip(
     Ok((
         StatusCode::OK,
         Json(json!({
-            "hostname": state.dns.hostname_for(&updated.subdomain),
+            "hostname": updated.hostname(state.dns.base_domain()),
             "ip": updated.ip,
             "wildcard": updated.wildcard
         })),
@@ -660,7 +752,11 @@ async fn acme_dns_update(
     let mut ring = account.txt_records.clone();
     if let Err(err) = state
         .dns
-        .push_acme_txt(&account.subdomain, &body.txt, &mut ring)
+        .push_acme_txt(
+            &account.hostname(state.dns.base_domain()),
+            &body.txt,
+            &mut ring,
+        )
         .await
     {
         error!(err = %format!("{err:#}"), username = %account.username, "failed pushing ACME TXT record");
@@ -699,14 +795,25 @@ async fn delete_account_admin(
     }
     check_admin_auth(&headers, state.admin_token.as_deref())?;
 
+    // `id` may be a username, a bare subdomain (default BASE_DOMAIN) or a full
+    // hostname under any configured base domain.
     let trimmed = id.trim().trim_end_matches('.').to_ascii_lowercase();
-    let base_suffix = format!(".{}", state.dns.base_domain());
-    let slug = trimmed.strip_suffix(&base_suffix).unwrap_or(&trimmed);
+    let default_domain = state.dns.base_domain();
+    let index_key = state
+        .dns
+        .base_domains()
+        .iter()
+        .find_map(|d| {
+            let slug = trimmed.strip_suffix(&format!(".{d}"))?;
+            let domain = (d != default_domain).then_some(d.as_str());
+            Some(subdomain_index_key(slug, domain))
+        })
+        .unwrap_or_else(|| trimmed.clone());
 
     let account = state
         .store
         .get_by_username(&id)?
-        .or(state.store.get_by_subdomain(slug)?)
+        .or(state.store.get_by_subdomain(&index_key)?)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "account not found"))?;
 
     delete_account_and_dns(&state, &account).await
@@ -716,10 +823,11 @@ async fn delete_account_and_dns(
     state: &AppState,
     account: &AccountRecord,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let hostname = account.hostname(state.dns.base_domain());
     if let Err(err) = state
         .dns
-        .delete_subdomain_records(
-            &account.subdomain,
+        .delete_host_records(
+            &hostname,
             account.host_record_id.as_deref(),
             account.wildcard_record_id.as_deref(),
             &account.txt_records,
@@ -739,7 +847,6 @@ async fn delete_account_and_dns(
     }
 
     state.store.delete_account(&account.username)?;
-    let hostname = state.dns.hostname_for(&account.subdomain);
     info!(username = %account.username, %hostname, "deleted account and DNS records");
 
     Ok((
@@ -750,4 +857,39 @@ async fn delete_account_and_dns(
             "hostname": hostname
         })),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_host_label;
+
+    #[test]
+    fn host_label_validation() {
+        assert_eq!(normalize_host_label("mqtt").unwrap(), "mqtt");
+        assert_eq!(
+            normalize_host_label(" HomeAssistant ").unwrap(),
+            "homeassistant"
+        );
+        assert_eq!(normalize_host_label("a").unwrap(), "a");
+        assert_eq!(normalize_host_label("x-1-y").unwrap(), "x-1-y");
+        assert!(normalize_host_label(&"a".repeat(63)).is_ok());
+
+        for bad in [
+            "",
+            "-mqtt",
+            "mqtt-",
+            "mq.tt",
+            "mq_tt",
+            "*",
+            "_acme-challenge",
+            "mqtt.lan.hexe.monster",
+            "m\u{fc}nchen",
+        ] {
+            assert!(
+                normalize_host_label(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        assert!(normalize_host_label(&"a".repeat(64)).is_err());
+    }
 }
